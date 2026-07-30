@@ -1,0 +1,31 @@
+name: jibjunghapsida
+description: 집중합시다 최종 통합본
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.3.2
+  table_calendar: ^3.1.2
+  http: ^1.2.2
+  image_picker: ^1.1.2
+  firebase_core: ^4.9.0
+  cloud_firestore: ^6.4.1
+  file_picker: ^8.1.7
+  audioplayers: ^6.0.0
+  flutter_image_compress: ^2.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/
+    - assets/audio/

@@ -1,0 +1,67 @@
+{
+  "project_info": {
+    "project_number": "262152368876",
+    "project_id": "adhdproject-ce7cc",
+    "storage_bucket": "adhdproject-ce7cc.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:262152368876:android:a8959c656f47f39fa32bc9",
+        "android_client_info": {
+          "package_name": "com.example.focubridge_app2"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCK1kL1xjjTNdt6w3607ii9qTUCCnGYHTI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:262152368876:android:5cd187d9b40f71a8a32bc9",
+        "android_client_info": {
+          "package_name": "com.example.jibjunghapsida"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCK1kL1xjjTNdt6w3607ii9qTUCCnGYHTI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:262152368876:android:20ff6d53701060b2a32bc9",
+        "android_client_info": {
+          "package_name": "com.paichai.flutter_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCK1kL1xjjTNdt6w3607ii9qTUCCnGYHTI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
