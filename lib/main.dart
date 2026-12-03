@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'screens/login_screen.dart';
 import 'screens/main_shell.dart';
+import 'services/notification_service.dart';
 import 'services/storage_service.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'firebase_options.dart';
@@ -19,6 +20,26 @@ class AppThemeController {
   }
 }
 
+/// 로그인 상태를 앱 어디서든 바꿀 수 있게 하는 컨트롤러입니다 (AppThemeController와 같은 패턴).
+/// 설정 화면처럼 루트에서 멀리 떨어진 곳에서도 로그아웃할 수 있어야 해서 콜백 대신 이걸 쓴다.
+class AppAuthController {
+  static final ValueNotifier<bool> isLoggedIn = ValueNotifier<bool>(false);
+
+  static Future<void> load() async {
+    isLoggedIn.value = await StorageService.getBool('is_logged_in') ?? false;
+  }
+
+  static Future<void> setLoggedIn(bool value) async {
+    await StorageService.saveBool('is_logged_in', value);
+    if (!value) {
+      // 다른 계정으로 다시 들어왔을 때 이전 사람의 알림이 뜨지 않게, 첫 탭부터 보이게.
+      await NotificationService.clearForLogout();
+      MainShellController.switchTab(0);
+    }
+    isLoggedIn.value = value;
+  }
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -31,6 +52,8 @@ void main() async {
   }
 
   await AppThemeController.load();
+  await AppAuthController.load();
+  await NotificationService.init();
   runApp(const FocusApp());
 }
 
@@ -42,37 +65,8 @@ class FocusApp extends StatefulWidget {
 }
 
 class _FocusAppState extends State<FocusApp> {
-  bool _loggedIn = false;
-  bool _loaded = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadLogin();
-  }
-
-  Future<void> _loadLogin() async {
-    final saved = await StorageService.getBool('is_logged_in') ?? false;
-    if (!mounted) return;
-    setState(() {
-      _loggedIn = saved;
-      _loaded = true;
-    });
-  }
-
-  Future<void> _setLogin(bool value) async {
-    await StorageService.saveBool('is_logged_in', value);
-    if (!mounted) return;
-    setState(() => _loggedIn = value);
-  }
-
   @override
   Widget build(BuildContext context) {
-    if (!_loaded) {
-      return const MaterialApp(
-          home: Scaffold(body: Center(child: CircularProgressIndicator())));
-    }
-
     return ValueListenableBuilder<bool>(
       valueListenable: AppThemeController.isDarkMode,
       builder: (context, dark, _) {
@@ -190,9 +184,12 @@ class _FocusAppState extends State<FocusApp> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
           ),
-          home: _loggedIn
-              ? MainShell(onLogout: () => _setLogin(false))
-              : LoginScreen(onLogin: () => _setLogin(true)),
+          home: ValueListenableBuilder<bool>(
+            valueListenable: AppAuthController.isLoggedIn,
+            builder: (context, loggedIn, _) => loggedIn
+                ? MainShell(onLogout: () => AppAuthController.setLoggedIn(false))
+                : LoginScreen(onLogin: () => AppAuthController.setLoggedIn(true)),
+          ),
         );
       },
     );

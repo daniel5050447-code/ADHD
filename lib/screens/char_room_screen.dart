@@ -121,6 +121,7 @@ class _CharRoomScreenState extends State<CharRoomScreen>
           final hasDone = _todos.any((t) => t.done);
           if (!hasDone) {
             _c.currentExp = max(0, _c.currentExp - 100);
+            if (_gs.starvingFrames <= 0) _gs.starvingFrames = 5 * _kFps;
             _addPopup('${_c.name}에게 밥을 주세요!',
                 (3 * _kFps).toInt(), color: Colors.black);
           }
@@ -132,7 +133,6 @@ class _CharRoomScreenState extends State<CharRoomScreen>
           t.active = false;
         }
         _locked = false;
-        if (_gs.starvingFrames <= 0) _gs.starvingFrames = 5 * _kFps;
         _todayDate = today;
         _hasCheckedPenalty = false;
       }

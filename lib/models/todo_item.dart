@@ -4,8 +4,9 @@ class TodoItem {
   final String id;
   String title;
   String time;
+  int? durationMin;
+  int? order;
   int priority;
-  int splitCount;
   bool isDone;
   bool isSubdivided;
   String? parentId;
@@ -19,8 +20,9 @@ class TodoItem {
     required this.id,
     required this.title,
     this.time = '',
+    this.durationMin,
+    this.order,
     this.priority = 1,
-    this.splitCount = 1,
     this.isDone = false,
     this.isSubdivided = false,
     this.parentId,
@@ -28,28 +30,6 @@ class TodoItem {
     DateTime? scheduledDate,
   })  : createdAt = createdAt ?? DateTime.now(),
         scheduledDate = scheduledDate ?? createdAt ?? DateTime.now();
-
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'priority': priority,
-        'splitCount': splitCount,
-        'isDone': isDone,
-        'isSubdivided': isSubdivided,
-        'parentId': parentId,
-        'createdAt': createdAt.toIso8601String(),
-      };
-
-  factory TodoItem.fromJson(Map<String, dynamic> json) => TodoItem(
-        id: json['id'] ?? DateTime.now().millisecondsSinceEpoch.toString(),
-        title: json['title'] ?? '',
-        priority: json['priority'] ?? 1,
-        splitCount: json['splitCount'] ?? 1,
-        isDone: json['isDone'] ?? false,
-        isSubdivided: json['isSubdivided'] ?? false,
-        parentId: json['parentId'] as String?,
-        createdAt: DateTime.tryParse(json['createdAt'] ?? '') ?? DateTime.now(),
-      );
 
   factory TodoItem.fromFirestore(String docId, Map<String, dynamic> data) {
     final createdAt = (data['created_at'] as Timestamp?)?.toDate();
@@ -59,9 +39,10 @@ class TodoItem {
       id: docId,
       title: data['title'] ?? '',
       time: data['time'] as String? ?? '',
+      durationMin: (data['duration_min'] as num?)?.toInt(),
+      order: (data['order'] as num?)?.toInt(),
       priority: (data['priority'] as num?)?.toInt() ?? 1,
       isDone: data['is_completed'] ?? false,
-      splitCount: (data['split_count'] as num?)?.toInt() ?? 1,
       isSubdivided: data['is_subdivided'] ?? false,
       parentId: data['parent_id'] as String?,
       createdAt: createdAt,

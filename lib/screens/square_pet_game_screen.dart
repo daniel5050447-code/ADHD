@@ -48,8 +48,10 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
   bool _triggerAllowed = false;
   int _overflowExp = 0;
 
-  // Daily penalty
-  late DateTime _todayDate;
+  // Daily penalty — 날짜를 pet_state에 저장해서, 앱을 껐다 켜도 지난날을 검사한다.
+  String? _lastCheckDate; // 마지막으로 페널티를 검사한 날 (yyyy-MM-dd)
+  String? _lastDoneDate; // 마지막으로 할 일을 완료한 날 (할 일 탭에서 완료한 것 포함)
+  bool _petStateLoaded = false;
   Timer? _dailyTimer;
 
   // Ticker
@@ -61,7 +63,6 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
   @override
   void initState() {
     super.initState();
-    _todayDate = _dateOnly(DateTime.now());
     _audio = AudioPlayer();
     _ticker = createTicker(_onTick)..start();
     _dailyTimer = Timer.periodic(const Duration(minutes: 1), (_) => _checkDailyPenalty());
@@ -87,10 +88,25 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
         .listen((snapshot) {
       if (!mounted) return;
 
+      // 세분화된 원본은 하위 단계로만 센다. 둘 다 세면 목록에 같은 일이 두 번 보이고,
+      // 마지막 단계를 끝낼 때 원본도 자동 완료되면서 EXP가 두 번 들어온다.
+      // 원본이 지워진 하위 단계(옛 데이터)는 어디서도 안 보이므로 게임에서도 뺀다.
+      final allIds = snapshot.docs.map((d) => d.id).toSet();
+      final parentsWithChildren = <String>{};
+      for (final d in snapshot.docs) {
+        final pid = d.data()['parent_id'] as String?;
+        if (pid != null && allIds.contains(pid)) parentsWithChildren.add(pid);
+      }
+      final gameDocs = snapshot.docs.where((d) {
+        if (parentsWithChildren.contains(d.id)) return false;
+        final pid = d.data()['parent_id'] as String?;
+        return pid == null || allIds.contains(pid);
+      }).toList();
+
       // 외부(할 일 화면)에서 완료/취소된 항목 감지
       int expToAdd = 0;
       int expToRemove = 0;
-      for (final doc in snapshot.docs) {
+      for (final doc in gameDocs) {
         final isNowCompleted = (doc.data()['is_completed'] as bool?) ?? false;
         final wasTracked = _lastCompletionState.containsKey(doc.id);
         final wasCompleted = _lastCompletionState[doc.id] ?? false;
@@ -106,9 +122,10 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
         }
         _lastCompletionState[doc.id] = isNowCompleted;
       }
-      final currentIds = snapshot.docs.map((d) => d.id).toSet();
+      final currentIds = gameDocs.map((d) => d.id).toSet();
       _lastCompletionState.removeWhere((id, _) => !currentIds.contains(id));
 
+      if (expToAdd > 0) _markDoneToday();
       setState(() {
         if (expToAdd > 0) {
           _gs.mainChar.currentExp += expToAdd;
@@ -137,7 +154,7 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
           for (final t in _todos)
             if (t.firestoreId != null) t.firestoreId!: t
         };
-        final incoming = snapshot.docs
+        final incoming = gameDocs
             .where((d) => !((d.data()['is_completed'] as bool?) ?? false))
             .map((d) {
           final existing = existingById[d.id];
@@ -162,6 +179,8 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
       if (!mounted || !doc.exists) return;
       final state = doc.data()?['pet_state'] as Map<String, dynamic>?;
       if (state == null) return;
+      _lastCheckDate = state['last_check_date'] as String?;
+      _lastDoneDate = state['last_done_date'] as String?;
       setState(() {
         _gs.mainChar.level = (state['level'] as int?) ?? 1;
         _gs.mainChar.currentExp = (state['current_exp'] as int?) ?? 0;
@@ -185,7 +204,11 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
           _gs.catChar.maxExp = (cat['max_exp'] as int?) ?? 1000;
         }
       });
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      // 저장된 상태가 없어도(첫 실행) 검사는 시작한다 — 아래 _checkDailyPenalty가 오늘을 기준일로 잡는다.
+      _petStateLoaded = true;
+    }
   }
 
   Future<void> _startMusic() async {
@@ -196,7 +219,6 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
     } catch (_) {}
   }
 
-  DateTime _dateOnly(DateTime dt) => DateTime(dt.year, dt.month, dt.day);
 
   void _onTick(Duration elapsed) {
     _nowMs = elapsed.inMilliseconds;
@@ -263,53 +285,56 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
     ));
   }
 
+  String _dateKey(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  void _markDoneToday() {
+    // 자정 직후 첫 완료가 페널티 검사보다 먼저 오면 어제 기록을 덮어쓰므로, 검사부터 끝낸다.
+    _checkDailyPenalty();
+    _lastDoneDate = _dateKey(DateTime.now());
+  }
+
   void _checkDailyPenalty() {
-    final now = DateTime.now();
-    final today = _dateOnly(now);
-    if (today.isAfter(_todayDate)) {
-      if (!_gs.hasCheckedPenalty) {
-        final hasDone = _todos.any((t) => t.done);
-        if (!hasDone) {
-          if (mounted) setState(() {
-            _gs.mainChar.currentExp = max(0, _gs.mainChar.currentExp - 100);
-          });
-          _addPopup('${_gs.mainChar.name}에게 밥을 주세요!',
-              (3 * kFps).toInt(), color: Colors.black);
+    if (!_petStateLoaded) return;
+    final today = _dateKey(DateTime.now());
+    final last = _lastCheckDate;
+    if (last == null) {
+      // 첫 실행 — 비교할 지난날이 없으니 오늘을 기준일로만 잡는다.
+      _lastCheckDate = today;
+      _savePetState();
+      return;
+    }
+    if (last == today) return;
+
+    final missed = missedDailyGoal(
+        lastCheckDate: last, today: today, lastDoneDate: _lastDoneDate);
+
+    if (mounted) {
+      setState(() {
+        if (missed) {
+          _gs.mainChar.currentExp = max(0, _gs.mainChar.currentExp - 100);
+          if (_gs.starvingFrames <= 0) _gs.starvingFrames = 5 * kFps;
         }
-        _gs.hasCheckedPenalty = true;
-      }
-      if (mounted) setState(() {
-        for (var t in _todos) {
+        // 게임 안에서 직접 적은 칸만 비운다. 실제 할 일(Firestore)은 목록 스트림이 관리한다.
+        for (var t in _todos.where((t) => t.firestoreId == null)) {
           t.done = false;
           t.text = '할 일을 입력하세요';
           t.active = false;
         }
         _locked = false;
-        if (_gs.starvingFrames <= 0) _gs.starvingFrames = 5 * kFps;
-        _todayDate = today;
-        _gs.hasCheckedPenalty = false;
       });
     }
-  }
-
-  Future<void> _loadTodos() async {
-    try {
-      final docs = await _firestore
-          .collection('users').doc(_userId)
-          .collection('tasks')
-          .where('is_completed', isEqualTo: false).get();
-      if (!mounted) return;
-      setState(() {
-        _todos = docs.docs.map((d) => TodoItem(
-          firestoreId: d.id,
-          text: d.data()['title'] as String? ?? '할 일',
-        )).toList();
-      });
-    } catch (_) {}
+    if (missed) {
+      _addPopup('${_gs.mainChar.name}에게 밥을 주세요!',
+          (3 * kFps).toInt(), color: Colors.black);
+    }
+    _lastCheckDate = today;
+    _savePetState();
   }
 
   Future<void> _completeTodo(TodoItem item) async {
     if (item.done || _levelUpPending) return;
+    _markDoneToday();
     setState(() {
       item.done = true;
       item.active = false;
@@ -325,9 +350,17 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
     if (item.firestoreId != null) {
       _locallyCompletedIds.add(item.firestoreId!); // 스트림 이중 지급 방지
       try {
-        await _firestore.collection('users').doc(_userId)
-            .collection('tasks').doc(item.firestoreId)
-            .update({'is_completed': true});
+        final tasksCol = _firestore.collection('users').doc(_userId).collection('tasks');
+        final ref = tasksCol.doc(item.firestoreId);
+        await ref.update({'is_completed': true});
+        // 게임엔 하위 단계만 보이므로, 마지막 단계를 여기서 끝내면 원본도 완료로 맞춘다(할 일 탭과 동일).
+        final pid = (await ref.get()).data()?['parent_id'] as String?;
+        if (pid != null) {
+          final siblings = await tasksCol.where('parent_id', isEqualTo: pid).get();
+          if (siblings.docs.every((d) => d.data()['is_completed'] == true)) {
+            await tasksCol.doc(pid).update({'is_completed': true});
+          }
+        }
       } catch (_) {}
     }
     _savePetState();
@@ -344,6 +377,9 @@ class _SquarePetGameScreenState extends State<SquarePetGameScreen>
           'duck': {'level': _gs.duckChar.level, 'current_exp': _gs.duckChar.currentExp, 'max_exp': _gs.duckChar.maxExp},
           'rabbit': {'level': _gs.rabbitChar.level, 'current_exp': _gs.rabbitChar.currentExp, 'max_exp': _gs.rabbitChar.maxExp},
           'cat': {'level': _gs.catChar.level, 'current_exp': _gs.catChar.currentExp, 'max_exp': _gs.catChar.maxExp},
+          // 불러오기 전에 저장되면 저장된 날짜를 null로 덮어쓰므로, 불러온 뒤에만 기록한다.
+          if (_petStateLoaded) 'last_check_date': _lastCheckDate,
+          if (_petStateLoaded) 'last_done_date': _lastDoneDate,
           'updated_at': FieldValue.serverTimestamp(),
         }
       }, SetOptions(merge: true));

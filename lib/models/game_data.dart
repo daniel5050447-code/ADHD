@@ -96,7 +96,6 @@ class GameState {
   final PetCharacter catChar;
   bool isMusicOn;
   int starvingFrames;
-  bool hasCheckedPenalty;
 
   GameState({
     required this.mainChar,
@@ -105,7 +104,6 @@ class GameState {
     required this.catChar,
     this.isMusicOn = false,
     this.starvingFrames = 0,
-    this.hasCheckedPenalty = false,
   });
 
   factory GameState.initial() => GameState(
@@ -164,4 +162,15 @@ class GameState {
           ],
         ),
       );
+}
+
+// 여러 날을 비웠어도 페널티는 한 번 — 돌아온 사용자를 한꺼번에 깎지 않으려고.
+bool missedDailyGoal({
+  required String lastCheckDate,
+  required String today,
+  String? lastDoneDate,
+}) {
+  final skippedDays =
+      DateTime.parse(today).difference(DateTime.parse(lastCheckDate)).inDays > 1;
+  return lastDoneDate != lastCheckDate || skippedDays;
 }

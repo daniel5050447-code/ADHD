@@ -6,7 +6,7 @@ from async_runner import run_coroutine
 from gemini_client import db
 
 from .agents import run_scheduling, run_subdivisions
-from .prompts import DEFAULT_DURATION_MIN
+from .prompts import BREAK_EVERY_MIN, DEFAULT_DURATION_MIN
 from .schemas import ScheduleResult
 
 _DAY_NAMES = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
@@ -84,7 +84,8 @@ def _build_items(targets: list[dict], subdivisions: dict, minute_interval: int):
                 items.append({
                     'ref': ref,
                     'title': child.get('title', ''),
-                    'duration_min': minute_interval,
+                    # 자식이 세분화 당시 저장해둔 duration_min을 그대로 쓴다(없는 옛 데이터는 폴백).
+                    'duration_min': child.get('duration_min') or minute_interval,
                     'priority': child.get('priority') or 1,
                     'parent': f't{idx}',
                 })
@@ -92,6 +93,7 @@ def _build_items(targets: list[dict], subdivisions: dict, minute_interval: int):
                     'task_id': child['_id'],
                     'parent_task_id': task_id,
                     'title': child.get('title', ''),
+                    'priority': child.get('priority') or 1,
                     'is_new': False,
                 }
             continue
@@ -104,7 +106,7 @@ def _build_items(targets: list[dict], subdivisions: dict, minute_interval: int):
                 items.append({
                     'ref': ref,
                     'title': sub.title,
-                    'duration_min': minute_interval,
+                    'duration_min': sub.duration_min,
                     'priority': sub.priority,
                     'parent': f't{idx}',
                 })
@@ -112,6 +114,7 @@ def _build_items(targets: list[dict], subdivisions: dict, minute_interval: int):
                     'task_id': None,
                     'parent_task_id': task_id,
                     'title': sub.title,
+                    'priority': sub.priority,
                     'is_new': True,
                 }
             continue
@@ -135,6 +138,7 @@ def _build_items(targets: list[dict], subdivisions: dict, minute_interval: int):
             'task_id': task_id,
             'parent_task_id': None,
             'title': t['title'],
+            'priority': t['priority'],
             'is_new': False,
         }
 
@@ -146,7 +150,7 @@ def _apply_schedule(result: ScheduleResult, ref_map: dict) -> list[dict]:
 
     - 모르는 ref(환각)는 버리고 경고
     - 중복 ref는 첫 번째만 사용
-    - 스케줄러가 빠뜨린 항목은 time='' 으로 남겨 앱에서 "미배치"로 보이게 한다
+    - 스케줄러가 빠뜨린 항목은 order=None으로 남겨 앱에서 "미배치"로 보이게 한다
     """
     slots = []
     seen = set()
@@ -165,8 +169,9 @@ def _apply_schedule(result: ScheduleResult, ref_map: dict) -> list[dict]:
             'task_id': target['task_id'],
             'parent_task_id': target['parent_task_id'],
             'title': target['title'],
-            'time': slot.time,
+            'order': slot.order,
             'duration_min': slot.duration_min,
+            'priority': target.get('priority') or 1,
             'is_new': target['is_new'],
         })
 
@@ -180,24 +185,76 @@ def _apply_schedule(result: ScheduleResult, ref_map: dict) -> list[dict]:
                 'task_id': target['task_id'],
                 'parent_task_id': target['parent_task_id'],
                 'title': target['title'],
-                'time': '',
+                'order': None,
                 'duration_min': DEFAULT_DURATION_MIN,
+                'priority': target.get('priority') or 1,
                 'is_new': target['is_new'],
             })
 
     return slots
 
 
-async def run_schedule_pipeline(user_id: str, target_date: datetime.date, minute_interval: int):
+def _resolve_order(slots: list[dict]) -> list[dict]:
+    """LLM이 매긴 order가 중복되거나 건너뛸 수 있어서, 여기서 다시 정렬해
+    1부터 빈틈없이 재부여한다. order가 없는(미배치) 항목은 맨 뒤로 보낸다.
+
+    "순서가 겹치거나 비면 안 된다"는 정확한 산술 규칙이라, 이전에 시간 겹침을
+    코드로 강제 보정했던 것과 같은 이유로 여기서도 LLM 출력을 그대로 믿지 않는다.
+    """
+    ordered = [s for s in slots if s.get('order') is not None]
+    unassigned = [s for s in slots if s.get('order') is None]
+    ordered.sort(key=lambda s: s['order'])
+
+    for i, slot in enumerate(ordered, start=1):
+        if slot['order'] != i:
+            print(f"⚠️ 순서 보정: '{slot['title']}' {slot['order']} -> {i}")
+        slot['order'] = i
+
+    return ordered + unassigned
+
+
+def _tasks_with_pending_subdivision(user_id: str) -> set:
+    """수동 세분화 제안이 아직 승인 대기 중인 할 일의 id 집합.
+
+    자동배치는 "이미 세분화됐나"를 승인이 끝난 자식 유무로만 판단하기 때문에,
+    이 확인이 없으면 승인 대기 중인 제안을 못 보고 같은 할 일을 처음부터 다시
+    세분화한다 → 두 벌이 각각 승인되면 자식이 중복 생성된다.
+    """
+    pending = set()
+    try:
+        for doc in db.collection('pending_subdivisions').where('uid', '==', user_id).stream():
+            data = doc.to_dict() or {}
+            if data.get('status') != 'pending':
+                continue
+            tid = data.get('original_task_id')
+            if tid:
+                pending.add(tid)
+    except Exception as e:
+        print(f'⚠️ 대기 중인 세분화 제안 조회 실패 (무시하고 진행): {e}')
+    return pending
+
+
+async def run_schedule_pipeline(user_id: str, target_date: datetime.date, minute_interval: int,
+                                break_every_min: int = BREAK_EVERY_MIN):
     targets = _collect_target_tasks(user_id, target_date)
     if not targets:
         return None, []
 
-    # ① 세분화가 필요한 것만 골라 병렬 세분화 (이미 쪼개진 건 제외)
+    # ① 세분화가 필요한 것만 골라 병렬 세분화.
+    #    - 이미 승인돼 자식이 생긴 건 제외
+    #    - 수동 세분화가 승인 대기 중인 것도 제외(중복 세분화 방지) → 단일 블록으로 배치
+    pending_sub = _tasks_with_pending_subdivision(user_id)
+    if pending_sub:
+        skipped = [t['title'] for t in targets if t['task_id'] in pending_sub]
+        if skipped:
+            print(f'⏭️ 세분화 승인 대기 중이라 자동 세분화 건너뜀: {skipped}')
+
     to_subdivide = [
         {'task_id': t['task_id'], 'title': t['title'], 'target_hours': t['target_hours']}
         for t in targets
-        if t.get('target_hours') and not (t['is_subdivided'] and t['children'])
+        if t.get('target_hours')
+        and not (t['is_subdivided'] and t['children'])
+        and t['task_id'] not in pending_sub
     ]
     print(f'🔪 세분화 대상 {len(to_subdivide)}개 / 전체 할 일 {len(targets)}개')
     subdivisions = await run_subdivisions(to_subdivide, minute_interval)
@@ -210,9 +267,11 @@ async def run_schedule_pipeline(user_id: str, target_date: datetime.date, minute
     print(f'📅 배치할 항목 {len(items)}개')
     date_str = target_date.strftime('%Y-%m-%d')
     day_name = _DAY_NAMES[target_date.weekday()]
-    result = await run_scheduling(items, date_str, day_name)
+    result = await run_scheduling(items, date_str, day_name, break_every_min)
 
-    return result, _apply_schedule(result, ref_map)
+    slots = _apply_schedule(result, ref_map)
+    slots = _resolve_order(slots)
+    return result, slots
 
 
 def on_schedule_snapshot(col_snapshot, changes, read_time):
@@ -230,10 +289,14 @@ def on_schedule_snapshot(col_snapshot, changes, read_time):
 
             target_date = _to_local_date(data.get('date')) or datetime.date.today()
             minute_interval = data.get('minute_interval', 15)
+            # 맞춤 설정의 휴식 간격(앱이 보냄). 이상한 값이면 기본값.
+            break_every_min = data.get('break_every_min')
+            if not isinstance(break_every_min, int) or not 30 <= break_every_min <= 180:
+                break_every_min = BREAK_EVERY_MIN
             print(f'📩 자동 배치 요청 수신 / uid={user_id} / {target_date} / {minute_interval}분 단위')
 
             result, slots = run_coroutine(
-                run_schedule_pipeline(user_id, target_date, minute_interval)
+                run_schedule_pipeline(user_id, target_date, minute_interval, break_every_min)
             )
 
             if not slots:

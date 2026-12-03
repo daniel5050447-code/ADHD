@@ -6,12 +6,14 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../models/todo_item.dart';
 import '../models/calendar_event.dart';
+import '../models/screening.dart';
 import '../models/story_item.dart';
+import '../services/screening_service.dart';
 import '../services/storage_service.dart';
+import 'fraud_check_screen.dart';
 import 'settings_screen.dart';
 import 'calendar_screen.dart';
-import 'todo_screen.dart';
-import 'ai_screen.dart';
+import 'main_shell.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -31,6 +33,8 @@ class _HomeScreenState extends State<HomeScreen> {
   StreamSubscription? _todosSub;
   StreamSubscription? _eventsSub;
   StreamSubscription? _storiesSub;
+  StreamSubscription<UserPrefs>? _prefsSub;
+  UserPrefs _prefs = const UserPrefs();
 
   final List<String> _storyEmojis = const ['🐱', '📘', '🌸', '☕', '⭐', '📝', '🍀', '🔥', '💻', '🎵'];
 
@@ -45,6 +49,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _todosSub?.cancel();
     _eventsSub?.cancel();
     _storiesSub?.cancel();
+    _prefsSub?.cancel();
     super.dispose();
   }
 
@@ -102,6 +107,50 @@ class _HomeScreenState extends State<HomeScreen> {
         ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
       setState(() => _stories = list);
     });
+
+    _prefsSub?.cancel();
+    _prefsSub = ScreeningService.watchPrefs(userId).listen(
+      (p) { if (mounted) setState(() => _prefs = p); },
+      onError: (e) => debugPrint('[Prefs] 리스너 오류: $e'),
+    );
+  }
+
+  // 맞춤 설정에 따라 계약서 검사 바로가기. 'pinned'면 맨 위에 두고 쓰는 법까지 알려준다.
+  Widget _contractShortcut(bool dark, {required bool pinned}) {
+    return _card(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const FraudCheckScreen())),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 16, 14, 16),
+          child: Row(children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: const BoxDecoration(color: Color(0xFFEDE9FF), shape: BoxShape.circle),
+              child: const Center(child: Text('🕵️', style: TextStyle(fontSize: 22))),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('계약서 사기 검사',
+                    style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold,
+                        color: dark ? Colors.white : const Color(0xFF2D2A24))),
+                const SizedBox(height: 3),
+                Text(
+                  pinned
+                      ? '서명하기 전에 계약서 사진이나 글을 넣어 보세요. 불리한 조항을 찾아 쉽게 알려 드려요.'
+                      : '서명 전에 불리한 조항이 있는지 확인해요',
+                  style: TextStyle(fontSize: 12.5, height: 1.45,
+                      color: dark ? Colors.white60 : const Color(0xFF8A8078)),
+                ),
+              ]),
+            ),
+            const Icon(Icons.chevron_right, color: Color(0xFF8B7CF6)),
+          ]),
+        ),
+      ),
+    );
   }
 
   void _openAddStoryDialog() {
@@ -250,24 +299,37 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _deleteTodo(String docId) async {
+  Future<void> _deleteTodo(String docId, List<TodoItem> children) async {
     if (_userId == null) return;
-    await _firestore.collection('users').doc(_userId).collection('tasks').doc(docId).delete();
+    final tasksCol = _firestore.collection('users').doc(_userId).collection('tasks');
+    final batch = _firestore.batch();
+    batch.delete(tasksCol.doc(docId));
+    for (final c in children) {
+      batch.delete(tasksCol.doc(c.id));
+    }
+    await batch.commit();
   }
 
   Future<void> _deleteImportantOne() async {
     if (_userId == null) return;
+    // 이미 세분화된 할 일은 백엔드가 건너뛰므로 처음부터 후보에서 뺀다.
     final sorted = _todos
-        .where((e) => !e.isDone && e.parentId == null)
+        .where((e) => !e.isDone && e.parentId == null && !e.isSubdivided)
         .toList()
       ..sort((a, b) => b.priority.compareTo(a.priority));
-    if (sorted.isEmpty) return;
+    if (sorted.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('새로 세분화할 할 일이 없어요')),
+      );
+      return;
+    }
     final top = sorted.first;
 
     await _firestore.collection('user_queries').add({
       'query': "'${top.title}' 일정을 잘게 세분화해줘",
       'uid': _userId,
       'target_task_id': top.id,
+      'minute_interval': _prefs.unitMinutes, // 맞춤 설정의 세분화 단위
       'created_at': FieldValue.serverTimestamp(),
     });
 
@@ -346,12 +408,20 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: const Text('조금 느려도 앞으로 가는 중이에요 ✨', style: TextStyle(fontSize: 13, color: Color(0xFF8B7CF6), fontWeight: FontWeight.w600)),
               ),
               const SizedBox(height: 26),
+              if (_prefs.contractShortcut == 'pinned') ...[
+                _contractShortcut(dark, pinned: true),
+                const SizedBox(height: 16),
+              ],
               if (_stories.isNotEmpty) ...[
                 _storyRow(),
                 const SizedBox(height: 24),
               ],
               _progressCard(dark),
               const SizedBox(height: 16),
+              if (_prefs.contractShortcut == 'home') ...[
+                _contractShortcut(dark, pinned: false),
+                const SizedBox(height: 16),
+              ],
               _weekScheduleCard(textColor, dark),
               const SizedBox(height: 26),
               _rememberHeader(textColor),
@@ -516,7 +586,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ]),
               const SizedBox(height: 16),
               SizedBox(
-                height: 145,
+                height: 160,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: days.length,
@@ -525,6 +595,17 @@ class _HomeScreenState extends State<HomeScreen> {
                     final d = days[i];
                     final isToday = d.year == now.year && d.month == now.month && d.day == now.day;
                     final dayEvents = _events.where((e) => e.date.year == d.year && e.date.month == d.month && e.date.day == d.day).toList();
+                    // 캘린더 화면과 동일한 기준: 부모 없는(세분화 자식이 아닌) 최상위 할 일만,
+                    // scheduledDate(= date, 없으면 created_at)로 그 날짜에 속하는지 판단한다.
+                    final dayTasks = _todos.where((t) =>
+                        t.parentId == null &&
+                        t.scheduledDate.year == d.year &&
+                        t.scheduledDate.month == d.month &&
+                        t.scheduledDate.day == d.day).toList();
+                    final dayItems = [
+                      ...dayEvents.map((e) => (emoji: e.emoji, title: e.title)),
+                      ...dayTasks.map((t) => (emoji: '📝', title: t.title)),
+                    ];
                     final dayLabel = '${d.day} ${['월', '화', '수', '목', '금', '토', '일'][d.weekday - 1]}';
                     final dayTextColor = isToday ? const Color(0xFF8B7CF6) : textColor;
                     return Container(
@@ -545,12 +626,15 @@ class _HomeScreenState extends State<HomeScreen> {
                                 )
                               : Text(dayLabel, style: TextStyle(fontSize: 23, fontWeight: FontWeight.w900, color: dayTextColor)),
                           const SizedBox(height: 12),
-                          ...dayEvents.take(2).map((e) => Container(
+                          ...dayItems.take(1).map((item) => Container(
                                 margin: const EdgeInsets.only(bottom: 6),
                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                                 decoration: BoxDecoration(color: dark ? const Color(0xFF2F2F2F) : const Color(0xFFF0EAFF), borderRadius: BorderRadius.circular(13)),
-                                child: Text('${e.emoji} ${e.title}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: textColor, fontSize: 12, fontWeight: FontWeight.w700)),
+                                child: Text('${item.emoji} ${item.title}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: textColor, fontSize: 12, fontWeight: FontWeight.w700)),
                               )),
+                          if (dayItems.length > 1)
+                            Text('+${dayItems.length - 1}개 더',
+                                style: TextStyle(color: textColor.withOpacity(0.6), fontSize: 11)),
                         ],
                       ),
                     );
@@ -569,7 +653,7 @@ class _HomeScreenState extends State<HomeScreen> {
       children: [
         Expanded(child: Text('잊지마세요', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: textColor))),
         TextButton(onPressed: _deleteImportantOne, child: const Text('AI에게 맡기기')),
-        TextButton(onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const TodoScreen())), child: const Text('할 일로 이동')),
+        TextButton(onPressed: () => MainShellController.switchTab(1), child: const Text('할 일로 이동')),
       ],
     );
   }
@@ -621,7 +705,10 @@ class _HomeScreenState extends State<HomeScreen> {
         builder: (context, setSheetState) {
           final doneCount = children.where((c) => c.isDone).length;
           final sorted = [...children]
-            ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+            ..sort((a, b) {
+              if (a.order != null && b.order != null) return a.order!.compareTo(b.order!);
+              return a.createdAt.compareTo(b.createdAt);
+            });
           return Padding(
             padding: const EdgeInsets.fromLTRB(22, 22, 22, 36),
             child: Column(
@@ -658,20 +745,24 @@ class _HomeScreenState extends State<HomeScreen> {
                         color: sub.isDone ? Colors.grey : null,
                       ),
                     ),
-                    subtitle: sub.title.contains(':')
-                        ? null
-                        : Text(
-                            _extractTime(sub.title),
-                            style: const TextStyle(fontSize: 12, color: Colors.grey),
-                          ),
+                    subtitle: sub.durationMin != null
+                        ? Text('${sub.durationMin}분',
+                            style: const TextStyle(fontSize: 12, color: Colors.grey))
+                        : (sub.time.isNotEmpty
+                            ? Text(sub.time,
+                                style: const TextStyle(fontSize: 12, color: Colors.grey))
+                            : null),
                     onChanged: (val) async {
-                      await _firestore
+                      final newVal = val ?? false;
+                      final tasksCol = _firestore
                           .collection('users')
                           .doc(_userId)
-                          .collection('tasks')
-                          .doc(sub.id)
-                          .update({'is_completed': val});
-                      setSheetState(() => sub.isDone = val ?? false);
+                          .collection('tasks');
+                      await tasksCol.doc(sub.id).update({'is_completed': newVal});
+                      setSheetState(() => sub.isDone = newVal);
+                      // 할 일 탭·캘린더와 같이, 하위 단계가 전부 끝나면 원본도 완료로 맞춘다.
+                      final allDone = children.every((c) => c.isDone);
+                      await tasksCol.doc(todo.id).update({'is_completed': allDone});
                     },
                   );
                 }),
@@ -681,11 +772,6 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       ),
     );
-  }
-
-  String _extractTime(String title) {
-    final match = RegExp(r'\d{2}:\d{2}').firstMatch(title);
-    return match != null ? match.group(0)! : '';
   }
 
   Widget _todoCard(TodoItem todo, List<TodoItem> children, Color textColor, bool dark) {
@@ -736,7 +822,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const Icon(Icons.chevron_right, color: Color(0xFF8B7CF6), size: 20),
             IconButton(
               icon: Icon(Icons.delete_outline, size: 22, color: dark ? Colors.white38 : Colors.black26),
-              onPressed: () => _deleteTodo(todo.id),
+              onPressed: () => _deleteTodo(todo.id, children),
             ),
           ],
         ),

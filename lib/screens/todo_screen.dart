@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
+import '../models/screening.dart';
 import '../models/todo_item.dart';
+import '../services/screening_service.dart';
 import '../services/storage_service.dart';
+import 'focus_timer_screen.dart';
 
 class TodoScreen extends StatefulWidget {
   const TodoScreen({super.key});
@@ -20,9 +23,19 @@ class _TodoScreenState extends State<TodoScreen> {
   StreamSubscription? _pendingSub;
   List<QueryDocumentSnapshot> _pendingItems = [];
   final Set<String> _expandedGroups = {};
+  final Set<String> _shownFailures = {};
+  // 요청은 보냈지만 아직 제안(또는 실패) 문서가 안 온 할 일 — 그 사이 버튼을 또 누르면 중복 요청이 된다.
+  final Set<String> _subdivideRequested = {};
+
+  bool _hasPendingProposal(String taskId) =>
+      _pendingItems.any((d) => (d.data() as Map)['original_task_id'] == taskId);
 
   StreamSubscription? _scheduleSub;
   QueryDocumentSnapshot? _pendingSchedule;
+
+  // 맞춤 설정(검사 결과로 정해지고 설정 화면에서 바꿀 수 있음)
+  UserPrefs _prefs = const UserPrefs();
+  StreamSubscription<UserPrefs>? _prefsSub;
 
   @override
   void initState() {
@@ -33,6 +46,7 @@ class _TodoScreenState extends State<TodoScreen> {
   @override
   void dispose() {
     _pendingSub?.cancel();
+    _prefsSub?.cancel();
     _scheduleSub?.cancel();
     _autoTriggerTimer?.cancel();
     _targetHours.dispose();
@@ -46,6 +60,10 @@ class _TodoScreenState extends State<TodoScreen> {
       setState(() => _userId = (id?.isNotEmpty == true) ? id : 'guest');
       _listenPending();
       _listenPendingSchedule();
+      _prefsSub = ScreeningService.watchPrefs(_userId!).listen(
+        (p) { if (mounted) setState(() => _prefs = p); },
+        onError: (e) => debugPrint('[Prefs] 리스너 오류: $e'),
+      );
     }
   }
 
@@ -62,7 +80,7 @@ class _TodoScreenState extends State<TodoScreen> {
         final today = DateUtils.dateOnly(DateTime.now());
         QueryDocumentSnapshot? match;
         for (final doc in snapshot.docs) {
-          final data = doc.data() as Map<String, dynamic>;
+          final data = doc.data();
           if (data['status'] != 'pending') continue;
           final ts = data['date'] as Timestamp?;
           if (ts == null) continue;
@@ -89,13 +107,30 @@ class _TodoScreenState extends State<TodoScreen> {
       (snapshot) {
         debugPrint('[Pending] 스냅샷 수신 - 문서 수: ${snapshot.docs.length}');
         if (!mounted) return;
+        // 백엔드가 세분화를 못 했을 때 남기는 실패 문서 → 한 번 안내하고 지운다.
+        // (홈 화면에서 요청해도 이 탭은 IndexedStack으로 살아 있어서 여기서 받는다.)
+        for (final doc in snapshot.docs) {
+          final data = doc.data();
+          if (data['status'] != 'failed' || !_shownFailures.add(doc.id)) continue;
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text("'${data['original_title'] ?? ''}' 세분화를 못 했어요 — ${data['reason'] ?? ''}"),
+          ));
+          doc.reference.delete();
+        }
         final pending = snapshot.docs.where((doc) {
-          final status = (doc.data() as Map<String, dynamic>)['status'];
+          final status = doc.data()['status'];
           debugPrint('[Pending] 문서 id=${doc.id}, status=$status');
           return status == 'pending';
         }).toList();
         debugPrint('[Pending] pending 상태 문서: ${pending.length}개');
-        setState(() => _pendingItems = pending);
+        final answered = snapshot.docs
+            .map((d) => d.data()['original_task_id'])
+            .whereType<String>()
+            .toSet();
+        setState(() {
+          _pendingItems = pending;
+          _subdivideRequested.removeAll(answered);
+        });
       },
       onError: (e) {
         debugPrint('[Pending] ❌ 리스너 오류: $e');
@@ -195,6 +230,7 @@ class _TodoScreenState extends State<TodoScreen> {
 
   Future<void> _subdivide(String docId, String title) async {
     if (_userId == null) return;
+    if (_subdivideRequested.contains(docId) || _hasPendingProposal(docId)) return;
 
     final int? interval = await showModalBottomSheet<int>(
       context: context,
@@ -213,6 +249,7 @@ class _TodoScreenState extends State<TodoScreen> {
       'created_at': FieldValue.serverTimestamp(),
     });
     if (mounted) {
+      setState(() => _subdivideRequested.add(docId));
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text("'$title' 세분화 요청을 핑이에게 보냈어요!")),
       );
@@ -231,6 +268,7 @@ class _TodoScreenState extends State<TodoScreen> {
       'uid': _userId,
       'date': Timestamp.fromDate(today),
       'minute_interval': interval,
+      'break_every_min': _prefs.breakEveryMin, // 맞춤 설정의 휴식 간격
       'created_at': FieldValue.serverTimestamp(),
     });
   }
@@ -263,14 +301,16 @@ class _TodoScreenState extends State<TodoScreen> {
   // 쌓이고 기존 시간표를 조용히 바꾸지 않는다.
   Timer? _autoTriggerTimer;
 
-  void _triggerAutoScheduleForNewTask() {
+  Future<void> _triggerAutoScheduleForNewTask() async {
     if (_userId == null) return;
     if (_selectedDate != DateUtils.dateOnly(DateTime.now())) return;
+    final enabled = await StorageService.getBool('auto_schedule_on_add') ?? true;
+    if (!enabled) return;
 
     _autoTriggerTimer?.cancel();
     _autoTriggerTimer = Timer(_autoTriggerDelay, () async {
       final saved = await StorageService.getString(_lastIntervalKey);
-      final interval = int.tryParse(saved ?? '') ?? 15;
+      final interval = int.tryParse(saved ?? '') ?? _prefs.unitMinutes;
       await _sendAutoScheduleRequest(interval);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -312,22 +352,22 @@ class _TodoScreenState extends State<TodoScreen> {
           Wrap(
             spacing: 10,
             runSpacing: 10,
-            children: [5, 10, 15, 20, 30]
-                .map((min) => OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Color(0xFF8B7CF6)),
-                        foregroundColor: const Color(0xFF8B7CF6),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12)),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 22, vertical: 12),
-                      ),
-                      onPressed: () => Navigator.pop(ctx, min),
-                      child: Text('$min분',
-                          style: const TextStyle(
-                              fontWeight: FontWeight.bold)),
-                    ))
-                .toList(),
+            children: [5, 10, 15, 20, 30].map((min) {
+              // 맞춤 설정(검사 결과 또는 설정 화면)에서 정한 단위를 추천으로 강조한다.
+              final recommended = min == _prefs.unitMinutes;
+              return OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: Color(0xFF8B7CF6)),
+                  backgroundColor: recommended ? const Color(0xFF8B7CF6) : null,
+                  foregroundColor: recommended ? Colors.white : const Color(0xFF8B7CF6),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+                ),
+                onPressed: () => Navigator.pop(ctx, min),
+                child: Text(recommended ? '$min분 · 추천' : '$min분',
+                    style: const TextStyle(fontWeight: FontWeight.bold)),
+              );
+            }).toList(),
           ),
         ],
       ),
@@ -402,7 +442,7 @@ class _TodoScreenState extends State<TodoScreen> {
                                 style: const TextStyle(
                                     fontWeight: FontWeight.w500)),
                             subtitle: Text(
-                              '${t['time'] ?? '시간 미정'}  ·  중요도 ${t['priority'] ?? 1}',
+                              '${t['duration_min'] != null ? '${t['duration_min']}분' : '시간 미정'}  ·  중요도 ${t['priority'] ?? 1}',
                               style: const TextStyle(fontSize: 12),
                             ),
                             activeColor: const Color(0xFF8B7CF6),
@@ -438,9 +478,13 @@ class _TodoScreenState extends State<TodoScreen> {
                     Expanded(
                       flex: 2,
                       child: ElevatedButton(
-                        onPressed: () async {
+                        // 하나도 안 고르고 저장하면 자식 없이 원본에 is_subdivided만 붙어서
+                        // 세분화 버튼이 사라지고 자동배치도 건너뛰는, 다시 못 쪼개는 할 일이 된다.
+                        onPressed: !checked.contains(true) ? null : () async {
                           // 세분화된 하위 할 일은 원본(부모)과 같은 날짜에 배정한다.
                           Timestamp? parentDate;
+                          bool alreadySubdivided = false;
+                          bool parentMissing = false;
                           if (originalTaskId != null) {
                             final parentSnap = await _firestore
                                 .collection('users')
@@ -448,14 +492,38 @@ class _TodoScreenState extends State<TodoScreen> {
                                 .collection('tasks')
                                 .doc(originalTaskId)
                                 .get();
+                            parentMissing = !parentSnap.exists;
                             final pData = parentSnap.data();
                             parentDate = (pData?['date'] as Timestamp?) ??
                                 (pData?['created_at'] as Timestamp?);
+                            alreadySubdivided =
+                                (pData?['is_subdivided'] as bool?) == true;
                           }
                           parentDate ??=
                               Timestamp.fromDate(DateUtils.dateOnly(DateTime.now()));
 
+                          // 이 제안이 대기하는 동안 다른 경로(자동 배치)로 이미 세분화가
+                          // 끝났다면, 그대로 저장하면 자식이 두 벌이 된다. 낡은 제안이므로 버린다.
+                          // 원본이 그 사이 지워졌으면 원본 업데이트가 실패해 저장 전체가 막힌다.
+                          if (alreadySubdivided || parentMissing) {
+                            await _firestore
+                                .collection('pending_subdivisions')
+                                .doc(pendingDocId)
+                                .delete();
+                            if (ctx.mounted && Navigator.canPop(ctx)) Navigator.pop(ctx);
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                    content: Text(parentMissing
+                                        ? '원본 할 일이 삭제돼서 이 제안은 넘어갈게요'
+                                        : '이미 세분화된 할 일이라 이 제안은 넘어갈게요')),
+                              );
+                            }
+                            return;
+                          }
+
                           final batch = _firestore.batch();
+                          int order = 0;
                           for (int i = 0; i < subtasks.length; i++) {
                             if (checked[i]) {
                               final ref = _firestore
@@ -465,7 +533,9 @@ class _TodoScreenState extends State<TodoScreen> {
                                   .doc();
                               batch.set(ref, {
                                 'title': subtasks[i]['title'],
-                                'time': subtasks[i]['time'] ?? '',
+                                'time': '',
+                                'duration_min': subtasks[i]['duration_min'] ?? 15,
+                                'order': ++order,
                                 'priority': subtasks[i]['priority'] ?? 1,
                                 'is_completed': false,
                                 'parent_id': originalTaskId,
@@ -519,15 +589,19 @@ class _TodoScreenState extends State<TodoScreen> {
     final breaks = rawBreaks.map((b) => Map<String, dynamic>.from(b as Map)).toList();
     final scheduleDate = data['date'] as Timestamp?;
 
-    final assigned = slots.where((s) => (s['time'] as String? ?? '').isNotEmpty).toList()
-      ..sort((a, b) => (a['time'] as String).compareTo(b['time'] as String));
-    final unassigned = slots.where((s) => (s['time'] as String? ?? '').isEmpty).toList();
+    final assigned = slots.where((s) => s['order'] != null).toList()
+      ..sort((a, b) => (a['order'] as num).compareTo(b['order'] as num));
+    final unassigned = slots.where((s) => s['order'] == null).toList();
 
-    // 배치된 항목과 쉬는 시간을 시간순으로 합쳐 하나의 타임라인으로 보여준다.
-    final timeline = [
-      ...assigned.map((s) => {'kind': 'slot', ...s}),
-      ...breaks.map((b) => {'kind': 'break', ...b}),
-    ]..sort((a, b) => (a['time'] as String).compareTo(b['time'] as String));
+    // 순서(order) 뒤에 해당 쉬는 시간을 끼워 넣어 하나의 목록으로 만든다.
+    // (정확한 시각 대신 순서만 정하기로 했으므로 타임라인이 아니라 순번 목록이다.)
+    final timeline = <Map<String, dynamic>>[];
+    for (final s in assigned) {
+      timeline.add({'kind': 'slot', ...s});
+      for (final b in breaks.where((b) => b['order'] == s['order'])) {
+        timeline.add({'kind': 'break', ...b});
+      }
+    }
 
     showModalBottomSheet(
       context: context,
@@ -555,7 +629,7 @@ class _TodoScreenState extends State<TodoScreen> {
                 const Text('📅', style: TextStyle(fontSize: 22)),
                 const SizedBox(width: 8),
                 const Expanded(
-                  child: Text('오늘 일정을 이렇게 배치했어요',
+                  child: Text('오늘 할 일 순서를 이렇게 정했어요',
                       style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                 ),
               ]),
@@ -583,18 +657,20 @@ class _TodoScreenState extends State<TodoScreen> {
                           padding: const EdgeInsets.symmetric(vertical: 6),
                           child: Row(children: [
                             SizedBox(
-                              width: 52,
-                              child: Text(
-                                entry['time'] as String? ?? '',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: isBreak
-                                      ? const Color(0xFF8A8078)
-                                      : const Color(0xFF8B7CF6),
-                                ),
-                              ),
+                              width: 28,
+                              child: isBreak
+                                  ? null
+                                  : Text(
+                                      '${entry['order']}',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                        color: Color(0xFF8B7CF6),
+                                      ),
+                                    ),
                             ),
+                            const SizedBox(width: 6),
                             Icon(
                               isBreak ? Icons.coffee_outlined : Icons.circle,
                               size: isBreak ? 16 : 8,
@@ -629,7 +705,7 @@ class _TodoScreenState extends State<TodoScreen> {
                         const Divider(height: 1),
                         const SizedBox(height: 8),
                         const Text(
-                          '⚠️ 시간을 못 정한 항목 (그대로 유지돼요)',
+                          '⚠️ 순서를 못 정한 항목 (그대로 유지돼요)',
                           style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
                         ),
                         ...unassigned.map((s) => Padding(
@@ -694,30 +770,64 @@ class _TodoScreenState extends State<TodoScreen> {
     final dateValue = scheduleDate ??
         Timestamp.fromDate(DateUtils.dateOnly(DateTime.now()));
 
+    // 이 제안이 만들어진 뒤에 이미 세분화가 끝난 부모가 있는지 확인한다.
+    // 있다면 그 부모에 대한 '새로 만들기' 항목은 낡은 제안이므로 건너뛴다 —
+    // 안 그러면 같은 할 일 밑에 자식이 두 벌 생긴다.
+    final staleParents = <String>{};
+    final newParentIds = slots
+        .where((s) => s['is_new'] == true && s['parent_task_id'] != null)
+        .map((s) => s['parent_task_id'] as String)
+        .toSet();
+    for (final pid in newParentIds) {
+      final snap = await tasksCol.doc(pid).get();
+      if (!snap.exists || (snap.data()?['is_subdivided'] as bool?) == true) {
+        staleParents.add(pid);
+      }
+    }
+
+    // 제안 이후 지워진 할 일에 update를 걸면 batch 전체가 실패하므로 미리 걸러낸다.
+    final existingIds = slots
+        .where((s) => s['is_new'] != true && s['task_id'] != null && s['order'] != null)
+        .map((s) => s['task_id'] as String)
+        .toSet();
+    final existingSnaps =
+        await Future.wait(existingIds.map((id) => tasksCol.doc(id).get()));
+    final deletedIds = {
+      for (final s in existingSnaps)
+        if (!s.exists) s.id
+    };
+
     final batch = _firestore.batch();
     final subdividedParents = <String>{};
+    int skipped = 0;
 
     for (final slot in slots) {
-      final time = slot['time'] as String? ?? '';
+      final order = slot['order'] as num?;
       final isNew = slot['is_new'] == true;
       final taskId = slot['task_id'] as String?;
       final parentTaskId = slot['parent_task_id'] as String?;
 
       if (isNew) {
+        if (parentTaskId != null && staleParents.contains(parentTaskId)) {
+          skipped++;
+          continue;
+        }
         final ref = tasksCol.doc();
         batch.set(ref, {
           'title': slot['title'] ?? '',
-          'time': time,
-          'priority': 1,
+          'time': '',
+          'order': order,
+          'duration_min': slot['duration_min'],
+          'priority': slot['priority'] ?? 1,
           'is_completed': false,
           if (parentTaskId != null) 'parent_id': parentTaskId,
           'date': dateValue,
           'created_at': FieldValue.serverTimestamp(),
         });
         if (parentTaskId != null) subdividedParents.add(parentTaskId);
-      } else if (taskId != null && time.isNotEmpty) {
-        // 시간을 못 정한 기존 항목은 건드리지 않고 그대로 둔다.
-        batch.update(tasksCol.doc(taskId), {'time': time});
+      } else if (taskId != null && order != null && !deletedIds.contains(taskId)) {
+        // 순서를 못 정한 기존 항목은 건드리지 않고 그대로 둔다.
+        batch.update(tasksCol.doc(taskId), {'order': order});
       }
     }
 
@@ -731,7 +841,11 @@ class _TodoScreenState extends State<TodoScreen> {
     if (Navigator.canPop(sheetCtx)) Navigator.pop(sheetCtx);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('오늘 일정이 배치됐어요! ✨')),
+        SnackBar(
+          content: Text(skipped > 0
+              ? '오늘 일정이 배치됐어요! (이미 세분화됐거나 삭제된 할 일의 단계 $skipped개는 건너뛰었어요)'
+              : '오늘 일정이 배치됐어요! ✨'),
+        ),
       );
     }
   }
@@ -848,15 +962,29 @@ class _TodoScreenState extends State<TodoScreen> {
                                         ),
                                       ),
                                       const SizedBox(width: 6),
+                                    ] else if (child.durationMin != null) ...[
+                                      const Icon(Icons.timer_outlined, size: 11, color: Color(0xFF8A8078)),
+                                      const SizedBox(width: 2),
+                                      Text(
+                                        '${child.durationMin}분',
+                                        style: const TextStyle(fontSize: 11, color: Color(0xFF8A8078)),
+                                      ),
+                                      const SizedBox(width: 6),
                                     ],
                                     Text('중요도 ${child.priority}', style: const TextStyle(fontSize: 11)),
                                   ],
                                 ),
-                                trailing: Checkbox(
-                                  value: child.isDone,
-                                  onChanged: (v) => _toggleChild(
-                                      child.id, child.isDone, parent.id, children),
-                                  activeColor: const Color(0xFF8B7CF6),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (!child.isDone) _focusButton(child),
+                                    Checkbox(
+                                      value: child.isDone,
+                                      onChanged: (v) => _toggleChild(
+                                          child.id, child.isDone, parent.id, children),
+                                      activeColor: const Color(0xFF8B7CF6),
+                                    ),
+                                  ],
                                 ),
                                 dense: true,
                               ),
@@ -874,6 +1002,32 @@ class _TodoScreenState extends State<TodoScreen> {
       ),
     );
   }
+
+  Future<void> _startFocus(TodoItem item) async {
+    if (_userId == null) return;
+    // 세분화된 단계는 정해둔 시간 그대로, 아니면 몇 분 집중할지 묻는다.
+    final minutes = item.durationMin ?? await pickFocusMinutes(context, item.title);
+    if (minutes == null || !mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => FocusTimerScreen(
+          userId: _userId!,
+          taskId: item.id,
+          title: item.title,
+          minutes: minutes,
+          parentId: item.parentId,
+        ),
+      ),
+    );
+  }
+
+  Widget _focusButton(TodoItem item) => IconButton(
+        icon: const Icon(Icons.play_circle_fill_rounded, color: Color(0xFF8B7CF6)),
+        tooltip: '집중 타이머 시작',
+        visualDensity: VisualDensity.compact,
+        onPressed: () => _startFocus(item),
+      );
 
   // 일반 할 일 카드
   Widget _buildRegularItem(TodoItem item) {
@@ -908,10 +1062,28 @@ class _TodoScreenState extends State<TodoScreen> {
                   ),
                 ),
                 const SizedBox(width: 8),
+              ] else if (item.order != null) ...[
+                const Icon(Icons.format_list_numbered, size: 12, color: Color(0xFF8B7CF6)),
+                const SizedBox(width: 3),
+                Text(
+                  '${item.order}번째',
+                  style: const TextStyle(
+                    color: Color(0xFF8B7CF6),
+                    fontWeight: FontWeight.w600,
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(width: 8),
               ],
               Text('중요도 ${item.priority}'),
               const SizedBox(width: 10),
-              if (!item.isDone)
+              if (!item.isDone && !item.isSubdivided &&
+                  (_subdivideRequested.contains(item.id) || _hasPendingProposal(item.id)))
+                Text(
+                  _hasPendingProposal(item.id) ? '승인 대기' : '세분화 중…',
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF8A8078)),
+                )
+              else if (!item.isDone && !item.isSubdivided)
                 GestureDetector(
                   onTap: () => _subdivide(item.id, item.title),
                   child: Container(
@@ -940,9 +1112,15 @@ class _TodoScreenState extends State<TodoScreen> {
                 ),
             ],
           ),
-          trailing: Checkbox(
-            value: item.isDone,
-            onChanged: (v) => _toggle(item.id, item.isDone),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!item.isDone) _focusButton(item),
+              Checkbox(
+                value: item.isDone,
+                onChanged: (v) => _toggle(item.id, item.isDone),
+              ),
+            ],
           ),
         ),
       ),
@@ -1000,9 +1178,13 @@ class _TodoScreenState extends State<TodoScreen> {
                   .add(item);
             }
           }
-          // 세분화 자식 항목은 시간순 정렬
+          // 세분화 자식 항목 정렬: 아직 시간 배정 전이면 세분화 당시 순서(order)대로,
+          // 시간이 배정됐으면(자동배치 승인 후) 시간순으로.
           for (final children in childrenMap.values) {
             children.sort((a, b) {
+              if (a.order != null && b.order != null) {
+                return a.order!.compareTo(b.order!);
+              }
               if (a.time.isEmpty && b.time.isEmpty) return 0;
               if (a.time.isEmpty) return 1;
               if (b.time.isEmpty) return -1;

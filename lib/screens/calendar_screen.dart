@@ -22,6 +22,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   StreamSubscription? _eventsSub;
   String? _userId;
   String _emoji = '🌸';
+  final Set<String> _expandedGroups = {};
 
   final List<String> _emojis = const [
     '❤️', '💔', '🍀', '🌸', '🔥', '💦', '✌️', '👌', '👍', '👎',
@@ -212,6 +213,174 @@ class _CalendarScreenState extends State<CalendarScreen> {
     await _firestore.collection('users').doc(_userId).collection('tasks').doc(taskId).delete();
   }
 
+  List<Map<String, dynamic>> _childrenOf(String parentId) {
+    return _tasks.where((t) => t['parent_id'] == parentId).toList();
+  }
+
+  Future<void> _deleteTaskWithChildren(
+      String parentId, List<Map<String, dynamic>> children) async {
+    if (_userId == null) return;
+    final tasksCol = _firestore.collection('users').doc(_userId).collection('tasks');
+    final batch = _firestore.batch();
+    batch.delete(tasksCol.doc(parentId));
+    for (final c in children) {
+      batch.delete(tasksCol.doc(c['id'] as String));
+    }
+    await batch.commit();
+  }
+
+  Future<void> _toggleChildTask(String childId, bool current, String parentId,
+      List<Map<String, dynamic>> children) async {
+    if (_userId == null) return;
+    final tasksCol = _firestore.collection('users').doc(_userId).collection('tasks');
+    final newState = !current;
+    await tasksCol.doc(childId).update({'is_completed': newState});
+    final allDone = children.every(
+        (c) => c['id'] == childId ? newState : (c['is_completed'] == true));
+    await tasksCol.doc(parentId).update({'is_completed': allDone});
+  }
+
+  // 세분화된 할 일은 todo 화면과 같은 완료 배지 + 펼치기 카드로, 아니면 기존 평범한 카드로.
+  Widget _taskEntry(Map<String, dynamic> t) {
+    final taskId = t['id'] as String;
+    final isSubdivided = t['is_subdivided'] == true;
+    final children = _childrenOf(taskId);
+
+    if (isSubdivided && children.isNotEmpty) {
+      final doneCount = children.where((c) => c['is_completed'] == true).length;
+      final allDone = doneCount == children.length;
+      final isExpanded = _expandedGroups.contains(taskId);
+
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+        child: Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFFF3EEFF),
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Column(
+            children: [
+              InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => setState(() {
+                  if (isExpanded) {
+                    _expandedGroups.remove(taskId);
+                  } else {
+                    _expandedGroups.add(taskId);
+                  }
+                }),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  child: Row(children: [
+                    const Text('📌', style: TextStyle(fontSize: 22)),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        t['title'] ?? '',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: const Color(0xFF2D2A24),
+                          decoration: allDone ? TextDecoration.lineThrough : null,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: allDone ? const Color(0xFFE8F5E9) : Colors.white,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        '$doneCount / ${children.length} 완료',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: allDone ? const Color(0xFF43A047) : const Color(0xFF8B7CF6),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    AnimatedRotation(
+                      turns: isExpanded ? 0.25 : 0,
+                      duration: const Duration(milliseconds: 250),
+                      child: const Icon(Icons.chevron_right, color: Color(0xFF8A8078)),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline, color: Color(0xFF8A8078)),
+                      onPressed: () => _deleteTaskWithChildren(taskId, children),
+                    ),
+                  ]),
+                ),
+              ),
+              AnimatedSize(
+                duration: const Duration(milliseconds: 250),
+                curve: Curves.easeInOut,
+                child: isExpanded
+                    ? Column(
+                        children: [
+                          const Divider(height: 1, indent: 16, endIndent: 16),
+                          ...children.map((c) => CheckboxListTile(
+                                value: c['is_completed'] == true,
+                                onChanged: (_) => _toggleChildTask(
+                                    c['id'] as String,
+                                    c['is_completed'] == true,
+                                    taskId,
+                                    children),
+                                title: Text(
+                                  c['title'] ?? '',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: const Color(0xFF2D2A24),
+                                    decoration: c['is_completed'] == true
+                                        ? TextDecoration.lineThrough
+                                        : null,
+                                  ),
+                                ),
+                                dense: true,
+                                activeColor: const Color(0xFF8B7CF6),
+                              )),
+                          const SizedBox(height: 6),
+                        ],
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // 세분화되지 않은 일반 할 일 (기존 그대로)
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+      child: Card(
+        color: const Color(0xFFF3EEFF),
+        child: ListTile(
+          leading: const Text('📌', style: TextStyle(fontSize: 24)),
+          title: Text(
+            t['title'] ?? '',
+            style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF2D2A24)),
+          ),
+          subtitle: Text(
+            '${t['time']?.isNotEmpty == true ? t['time'] : '시간 미정'}  ·  중요도 ${t['priority'] ?? 1}',
+            style: const TextStyle(fontSize: 12, color: Color(0xFF8A8078)),
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (t['is_completed'] == true)
+                const Icon(Icons.check_circle, color: Color(0xFF8B7CF6), size: 20),
+              IconButton(
+                icon: const Icon(Icons.delete_outline, color: Color(0xFF8A8078)),
+                onPressed: () => _deleteTask(taskId),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final selectedEvents = _eventsFor(_selected);
@@ -315,34 +484,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   ),
                 ),
               )),
-              ...selectedTasks.map((t) => Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-                child: Card(
-                  color: const Color(0xFFF3EEFF),
-                  child: ListTile(
-                    leading: const Text('📌', style: TextStyle(fontSize: 24)),
-                    title: Text(
-                      t['title'] ?? '',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                    subtitle: Text(
-                      '${t['time']?.isNotEmpty == true ? t['time'] : '시간 미정'}  ·  중요도 ${t['priority'] ?? 1}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (t['is_completed'] == true)
-                          const Icon(Icons.check_circle, color: Color(0xFF8B7CF6), size: 20),
-                        IconButton(
-                          icon: const Icon(Icons.delete_outline),
-                          onPressed: () => _deleteTask(t['id']),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              )),
+              ...selectedTasks.map(_taskEntry),
             ],
           ],
         ),

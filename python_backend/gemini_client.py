@@ -9,8 +9,15 @@ from firebase_admin import credentials, firestore
 from google import genai as google_genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-import fitz  # PyMuPDF
 from dotenv import load_dotenv
+
+# Windows 스마트 앱 컨트롤이 PyMuPDF의 DLL을 막는 경우가 있어서, 없어도 백엔드가 뜨도록
+# 선택적으로 불러온다. 없으면 PDF를 Gemini에 직접 보내 읽는다.
+try:
+    import pymupdf as fitz
+except Exception as _e:
+    fitz = None
+    print(f'⚠️ PyMuPDF를 불러오지 못해 PDF는 Gemini가 직접 읽습니다: {_e}')
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(current_dir, '.env'))
@@ -18,7 +25,12 @@ key_path = os.path.join(current_dir, 'serviceAccountKey.json')
 
 GEMINI_MODEL = 'gemini-flash-latest'  # 'gemini-2.5-flash'는 신규 프로젝트 키에서 404(단종) — 아래 참고
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
-_gemini_client = google_genai.Client(api_key=GEMINI_API_KEY)
+# google-genai 3.x부터 기본 API 버전이 v1로 바뀌었는데, 'gemini-flash-latest' 별칭은 v1beta에만 있다.
+# 버전을 고정해 두지 않으면 새로 설치한 venv에서 모든 호출이 404가 난다.
+_gemini_client = google_genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=genai_types.HttpOptions(api_version='v1beta'),
+)
 
 if not firebase_admin._apps:
     cred = credentials.Certificate(key_path)
@@ -135,7 +147,27 @@ def extract_text_with_vision(image_base64: str) -> str:
         return ''
 
 
+def extract_pdf_with_gemini(pdf_bytes: bytes) -> str:
+    try:
+        print('🔍 Gemini로 PDF 텍스트 추출 중...')
+        response = with_retry_sync(lambda: _gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[
+                genai_types.Part.from_bytes(data=pdf_bytes, mime_type='application/pdf'),
+                '이 PDF에 있는 모든 텍스트를 그대로 추출해줘. 텍스트만 출력하고 설명은 쓰지 마.',
+            ],
+        ))
+        text = (response.text or '').strip()
+        print(f'📄 추출된 텍스트: {len(text)}자')
+        return text
+    except Exception as e:
+        print(f'❌ Gemini PDF 추출 실패: {e}')
+        return ''
+
+
 def process_base64_file(file_base64: str, file_type: str) -> str:
+    if file_type == 'pdf' and fitz is None:
+        return extract_pdf_with_gemini(base64.b64decode(file_base64))
     if file_type == 'pdf':
         tmp_path = None
         try:

@@ -137,6 +137,19 @@ class _FraudCheckScreenState extends State<FraudCheckScreen> {
     return const Color(0xFF43A047);
   }
 
+  Color _severityColor(String? severity) {
+    switch (severity) {
+      case 'high':
+        return const Color(0xFFE53935);
+      case 'medium':
+        return const Color(0xFFFB8C00);
+      case 'low':
+        return const Color(0xFF43A047);
+      default:
+        return const Color(0xFF8A8078);
+    }
+  }
+
   void _showReportDetail(Map<String, dynamic> data) {
     final status = data['status'] as String? ?? 'completed';
     final riskScore = (data['risk_score'] as num?)?.toInt() ?? 0;
@@ -204,24 +217,36 @@ class _FraudCheckScreenState extends State<FraudCheckScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(summary, style: const TextStyle(fontSize: 14, height: 1.5)),
+                      Text(summary,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, height: 1.4)),
                       if (clauses.isNotEmpty) ...[
                         const SizedBox(height: 16),
-                        const Text('⚠️ 의심되는 조항',
+                        const Text('⚠️ 상세 검증 내용',
                             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
                         const SizedBox(height: 8),
-                        ...clauses.map((c) => Container(
+                        ...clauses.map((c) {
+                          final sevColor = _severityColor(c['severity'] as String?);
+                          return Container(
+                              key: ValueKey(c['clause']),
                               margin: const EdgeInsets.only(bottom: 10),
-                              padding: const EdgeInsets.all(12),
+                              clipBehavior: Clip.antiAlias,
                               decoration: BoxDecoration(
-                                color: const Color(0xFFFFF5F5),
+                                color: sevColor.withOpacity(0.06),
                                 borderRadius: BorderRadius.circular(14),
-                                border: Border.all(color: const Color(0xFFFFD5D5)),
+                                border: Border.all(color: sevColor.withOpacity(0.4)),
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(children: [
+                              child: Theme(
+                                data: Theme.of(context)
+                                    .copyWith(dividerColor: Colors.transparent),
+                                child: ExpansionTile(
+                                  shape: const Border(),
+                                  collapsedShape: const Border(),
+                                  backgroundColor: Colors.transparent,
+                                  collapsedBackgroundColor: Colors.transparent,
+                                  tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+                                  childrenPadding:
+                                      const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                                  title: Row(children: [
                                     Expanded(
                                       child: Text(
                                         c['clause'] ?? '',
@@ -229,28 +254,35 @@ class _FraudCheckScreenState extends State<FraudCheckScreen> {
                                             fontWeight: FontWeight.bold, fontSize: 13),
                                       ),
                                     ),
+                                    const SizedBox(width: 8),
                                     Container(
                                       padding: const EdgeInsets.symmetric(
                                           horizontal: 8, vertical: 2),
                                       decoration: BoxDecoration(
-                                        color: const Color(0xFFE53935).withOpacity(0.12),
+                                        color: sevColor.withOpacity(0.15),
                                         borderRadius: BorderRadius.circular(10),
                                       ),
                                       child: Text(
                                         c['severity'] ?? '',
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                             fontSize: 11,
                                             fontWeight: FontWeight.bold,
-                                            color: Color(0xFFE53935)),
+                                            color: sevColor),
                                       ),
                                     ),
                                   ]),
-                                  const SizedBox(height: 6),
-                                  Text(c['reason'] ?? '',
-                                      style: const TextStyle(fontSize: 12.5, height: 1.4)),
-                                ],
+                                  children: [
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(c['reason'] ?? '',
+                                          style:
+                                              const TextStyle(fontSize: 12.5, height: 1.4)),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            )),
+                            );
+                        }),
                       ],
                       const SizedBox(height: 8),
                       const Text(
@@ -469,47 +501,71 @@ class _FraudCheckScreenState extends State<FraudCheckScreen> {
                         ),
                         child: const Icon(Icons.delete_outline, color: Colors.red),
                       ),
-                      child: GestureDetector(
-                        onTap: () => _showReportDetail(data),
-                        child: Container(
-                          margin: const EdgeInsets.only(bottom: 10),
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).cardColor,
-                            borderRadius: BorderRadius.circular(18),
-                          ),
-                          child: Row(children: [
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: isError
-                                    ? const Color(0xFF8A8078).withOpacity(0.12)
-                                    : _riskColor(riskScore).withOpacity(0.15),
-                                shape: BoxShape.circle,
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).cardColor,
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children: [
+                              Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: isError
+                                      ? const Color(0xFF8A8078).withOpacity(0.12)
+                                      : _riskColor(riskScore).withOpacity(0.15),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Center(
+                                  child: isError
+                                      ? const Icon(Icons.error_outline,
+                                          size: 18, color: Color(0xFF8A8078))
+                                      : Text('$riskScore',
+                                          style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 13,
+                                              color: _riskColor(riskScore))),
+                                ),
                               ),
-                              child: Center(
-                                child: isError
-                                    ? const Icon(Icons.error_outline,
-                                        size: 18, color: Color(0xFF8A8078))
-                                    : Text('$riskScore',
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  isError ? '분석 실패' : summary,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 14, fontWeight: FontWeight.w600, height: 1.4),
+                                ),
+                              ),
+                            ]),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton(
+                                onPressed: () => _showReportDetail(data),
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text('더보기',
                                         style: TextStyle(
+                                            fontSize: 12.5,
                                             fontWeight: FontWeight.bold,
-                                            fontSize: 13,
-                                            color: _riskColor(riskScore))),
+                                            color: Color(0xFF8B7CF6))),
+                                    Icon(Icons.chevron_right, size: 16, color: Color(0xFF8B7CF6)),
+                                  ],
+                                ),
                               ),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                isError ? '분석 실패' : summary,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 13, height: 1.4),
-                              ),
-                            ),
-                            const Icon(Icons.chevron_right, color: Color(0xFF8A8078)),
-                          ]),
+                          ],
                         ),
                       ),
                     );

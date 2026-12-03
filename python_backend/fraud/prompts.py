@@ -82,6 +82,12 @@ def build_judge_prompt() -> str:
 - 검증가들의 의견이 갈리면 신중하게 종합적으로 판단하고, 근거가 약하면 risk_score를 낮게 잡아.
 - unfair_clauses의 sources에는 그 조항을 뒷받침한 검증 소스 이름(law/web/standard_practice)을 넣어.
 - severity는 low/medium/high 중 하나로.
+- summary는 반드시 **한 문장, 한 줄**로 핵심만 담아. ADHD 사용자도 한눈에 읽을 수 있게 쉽고
+  짧게 써(15~25자 정도). 자세한 근거나 설명은 summary에 넣지 말고 unfair_clauses의 reason에
+  담아 — summary는 목록 화면에 미리보기로 뜨는 헤드라인이고, reason이 "더보기"를 눌렀을 때
+  보이는 상세 설명이야.
+  예시: "위약금·수리비 조항이 임차인에게 불리해요" (O)
+  "본 계약서 검토 결과 ... 소지가 있으므로 전문가 상담을 권장합니다" (X, 너무 김)
 
 {LEGAL_TONE_GUARDRAIL}
 """
