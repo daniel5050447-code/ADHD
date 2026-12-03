@@ -21,7 +21,6 @@ class _AiScreenState extends State<AiScreen> {
   String? _userId;
   bool _sending = false;
   bool _waitingAI = false;
-  int _lastAiCount = 0;
 
   String? _attachedFileName;
   String? _attachedFileBase64;
@@ -121,7 +120,7 @@ class _AiScreenState extends State<AiScreen> {
     final text = _input.text.trim();
     final hasAttachment = _attachedFileBase64 != null;
 
-    if ((text.isEmpty && !hasAttachment) || _sending || _userId == null) return;
+    if ((text.isEmpty && !hasAttachment) || _sending || _waitingAI || _userId == null) return;
     setState(() => _sending = true);
 
     final query = text.isNotEmpty
@@ -232,13 +231,15 @@ class _AiScreenState extends State<AiScreen> {
                     : allDocs;
 
                 // 새 AI 메시지 감지 → 타이핑 인디케이터 해제
-                final aiCount = docs.where((d) => (d.data() as Map)['sender'] == 'ai').length;
-                if (_waitingAI && aiCount > _lastAiCount) {
+                // 메시지 개수를 세서 비교하면(이전 방식) 리스너가 여러 번 겹쳐 발동할 때
+                // 카운트가 어긋나서 답장이 온 뒤에도 인디케이터가 영영 안 사라지는 문제가 있었다.
+                // 대신 "가장 최근 메시지가 ai인가"만 직접 확인하면 어떤 순서로 몇 번을 다시
+                // 빌드하든 항상 같은 결론이 나와 어긋날 일이 없다.
+                final newestIsAi = docs.isNotEmpty && (docs.last.data() as Map)['sender'] == 'ai';
+                if (_waitingAI && newestIsAi) {
                   WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted) setState(() { _waitingAI = false; _lastAiCount = aiCount; });
+                    if (mounted) setState(() => _waitingAI = false);
                   });
-                } else if (!_waitingAI) {
-                  _lastAiCount = aiCount;
                 }
 
                 _scrollToBottom();

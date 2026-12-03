@@ -20,27 +20,28 @@ flutter clean
 flutter pub get
 flutter run
 flutter analyze         # lint (flutter_lints via analysis_options.yaml)
-flutter test            # runs test/widget_test.dart
+flutter test            # test/screening_test.dart — pins the screening scoring rules
 ```
-`test/widget_test.dart` is the default Flutter template test — it references a `MyApp` class that
-doesn't exist in this codebase (the real root widget is `FocusApp` in `lib/main.dart`), so `flutter
-test` currently fails to compile. Fix or rewrite this test before relying on it.
+Windows desktop builds need Windows **Developer Mode** on (plugin symlinks); without it
+`flutter run -d windows` fails with "Building with plugins requires symlink support".
 
 Python backend (separate process, run from `python_backend/`):
 ```
-py -m pip install -r requirements.txt
-py main.py
+.\venv\Scripts\Activate.ps1     # Windows PowerShell
+python main.py
 ```
 Requires:
-- Ollama running locally with a pulled model (`OLLAMA_MODEL` env var, defaults to `llama3.1` — not
-  `gemma:2b` as `README_RUN.txt` claims)
-- `python_backend/.env` with `GEMINI_API_KEY` (used for Gemini 2.5 Flash vision/OCR)
+- `python_backend/.env` with `GEMINI_API_KEY`. Optional: `LAW_API_KEY` (국가법령정보, fraud
+  law verification) and `HOLIDAY_API_KEY` (공공데이터포털 특일정보). Both fail open — the
+  feature is skipped, nothing breaks, when the key is absent.
 - `python_backend/serviceAccountKey.json` (Firebase Admin credentials)
-- `requirements.txt` lists `google-generativeai`, but `main.py` imports the newer `from google import
-  genai` SDK — install `google-genai` instead or the import will fail.
 
-There is no HTTP server in the backend (contrary to `README_RUN.txt`, which describes a Flask
-endpoint at `127.0.0.1:5000/chat`); communication is entirely via Firestore listeners.
+The venv must be created with an interpreter Windows Smart App Control already trusts (the
+`uv`-managed Python works); a venv built from an untrusted python.exe gets blocked at launch.
+
+There is no HTTP server in the backend (contrary to `README_RUN.txt`, which is stale and still
+describes a Flask endpoint at `127.0.0.1:5000/chat`); communication is entirely via Firestore
+listeners.
 
 ## Architecture
 
@@ -68,7 +69,10 @@ Two request modes distinguished by whether `target_task_id` is set:
 
 File attachments: images go straight to Gemini 2.5 Flash for OCR; PDFs are opened with PyMuPDF
 (`fitz`) and use extracted text directly if present, otherwise fall back to rendering pages to
-images and running them through the same Gemini OCR path.
+images and running them through the same Gemini OCR path. PyMuPDF is imported optionally —
+Smart App Control can block its `_mupdf` DLL; in that case PDFs are sent to Gemini directly
+(`extract_pdf_with_gemini`). The Gemini client is pinned to `api_version='v1beta'` because
+google-genai 3.x defaults to v1, where the `gemini-flash-latest` alias 404s.
 
 ### Data storage split
 
@@ -79,9 +83,8 @@ images and running them through the same Gemini OCR path.
 - **SharedPreferences** via `lib/services/storage_service.dart` (`StorageService`): login state
   (`is_logged_in`, `user_login_id`, `user_login_password`), dark mode, and all profile
   customization (name, image path, overlay text/position/size).
-- `lib/services/app_data_service.dart` is an intentionally empty stub left over from a migration
-  to Firestore — don't add logic there without checking if it should just move into the screens
-  that already own that data (`todo_screen.dart`, `home_screen.dart`, `calendar_screen.dart`).
+  There is no repository/service layer for Firestore data — each screen owns its own reads and
+  writes (`todo_screen.dart`, `home_screen.dart`, `calendar_screen.dart`).
 
 ### Auth is not real auth
 
@@ -99,6 +102,17 @@ unrelated work — flag it if asked to touch auth or security rules.
 - `lib/screens/main_shell.dart` — bottom `NavigationBar` with 4 tabs kept alive via `IndexedStack`:
   Home, Todo, AI, Game (`square_pet_game_screen.dart`). Calendar, Profile, Settings, and
   CharRoom are reached only via `Navigator.push` from Home/Settings/Game, not from the tab bar.
+- `lib/services/notification_service.dart` — local notifications (task times, 9am summary for the next
+  3 days, focus-timer end). `MainShell` watches the user's `tasks` and resyncs on every change. Windows
+  can't repeat notifications, hence "next 3 days" instead of a daily repeat. No-op on web.
+- `lib/screens/focus_timer_screen.dart` — focus timer started from the ▶ button on to-do items/steps;
+  completing marks the task done (parent auto-completes when all steps are done) and offers the next step.
+- First-run screening (`lib/models/screening.dart`, `screening_*_screen.dart`) — 23-item self-report
+  (not a diagnosis) shown once per account when `users/{uid}.screening` is missing (skip also counts).
+  Scores → stages → `users/{uid}.preferences` (`unit_minutes`, `break_every_min`, `reply_style`,
+  `contract_shortcut`), editable in Settings. History in top-level `screening_results`. The backend
+  reads `reply_style` for chat; the app sends `break_every_min` with `auto_schedule_requests`.
+  Thresholds follow the team's draft and are provisional — change them only in `screening.dart`.
 - `lib/models/game_data.dart` — `PetCharacter`/`GameState` models for the pet-growth game shared
   between `square_pet_game_screen.dart` and `char_room_screen.dart`; pet growth is driven by task
   completion elsewhere in the app.
